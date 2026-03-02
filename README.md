@@ -29,29 +29,52 @@ pip install .
 
 ## Usage
 
-```bash
-glissade <denovo_results> <database_results> <fasta_file> [options]
-```
+Glissade supports two input modes: the original mztab/psms.txt format, and a parquet-based format for working with custom de novo models.
 
-### Arguments
+### Default Mode (mztab + psms.txt)
+
+```bash
+glissade <denovo_results> <labelled_results> <fasta_file> [options]
+```
 
 | Argument | Description |
 | ---------- | ------------- |
 | `denovo_results` | Path to de novo sequencing results file (`.mztab` format) |
-| `database_results` | Path to database search results file (Tide `psms.txt` format) |
+| `labelled_results` | Path to database search results file (Tide `psms.txt` format) |
 | `fasta_file` | Path to reference FASTA file for peptide validation |
+
+**Example:**
+
+```bash
+glissade results.mztab tide_search.psms.txt uniprot_human.fasta -n 200
+```
+
+### Parquet Mode
+
+For working with custom de novo model outputs in parquet format:
+
+```bash
+glissade --parquet <denovo_results> <labelled_results> <fasta_file> [options]
+```
+
+| Argument | Description |
+| ---------- | ------------- |
+| `denovo_results` | Parquet file with de novo predictions (columns: `predictions`, `log_probs`, `spectrum_id`) |
+| `labelled_results` | Parquet file with labelled spectra at 1% FDR (columns: `sequence`, `spectrum_id`) |
+| `fasta_file` | Path to reference FASTA file for peptide validation |
+
+**Example:**
+
+```bash
+glissade --parquet denovo_predictions.parquet labelled_spectra.parquet uniprot_human.fasta
+```
 
 ### Options
 
 | Option | Default | Description |
 | -------- | --------- | ------------- |
+| `--parquet` | off | Enable parquet input mode |
 | `-n`, `--n_bootstraps` | 100 | Number of bootstrap iterations for FDR estimation |
-
-### Example
-
-```bash
-glissade results.mztab tide_search.psms.txt uniprot_human.fasta -n 200
-```
 
 ## Output
 
@@ -65,21 +88,44 @@ Glissade outputs a tab-separated file `peptide.tsv` containing:
 
 ## Input Formats
 
-### De novo results
+### Default Mode
 
-Currently supports `.mztab` format with columns:
+#### De novo results (mztab)
+
+Supports `.mztab` format with columns:
 
 - `spectra_ref`: Spectrum reference containing scan number
 - `sequence`: Predicted peptide sequence
 - `search_engine_score[1]`: De novo confidence score
 
-### Database search results
+#### Database search results (psms.txt)
 
-Currently supports Tide `psms.txt` format with columns:
+Supports Tide `psms.txt` format with columns:
 
 - `PSMId`: Peptide-spectrum match identifier
 - `peptide`: Database peptide sequence
 - `q-value`: Database search FDR
+
+### Parquet Mode
+
+#### De novo predictions parquet
+
+Parquet file containing all de novo predictions (labelled and unlabelled spectra):
+
+| Column | Description |
+| -------- | ------------- |
+| `predictions` | Predicted peptide sequence |
+| `log_probs` | Model confidence score (log probability) |
+| `spectrum_id` | Unique spectrum identifier |
+
+#### Labelled spectra parquet
+
+Parquet file containing spectra with known peptide identifications (pre-filtered to 1% FDR):
+
+| Column | Description |
+| -------- | ------------- |
+| `sequence` | Ground truth peptide sequence from database search |
+| `spectrum_id` | Unique spectrum identifier (must match de novo predictions file) |
 
 ## License
 

@@ -60,8 +60,87 @@ def read_data(db_file: str, denovo_file: str):
     return joined_df
 
 
+def read_parquet_data(denovo_file: str, labelled_file: str) -> pd.DataFrame:
+    """
+    Read in de novo predictions and labelled spectra from parquet files and join
+    on spectrum ID.
+
+    Parameters
+    ----------
+    denovo_file: Path to parquet file containing de novo predictions with columns:
+                 'predictions', 'log_probs', 'spectrum_id'
+    labelled_file: Path to parquet file containing labelled spectra with columns:
+                   'sequence', 'spectrum_id'
+
+    Returns
+    -------
+    joined_df: A combined dataframe containing de novo predictions and labels (where available)
+               with columns: 'denovo_peptide', 'denovo_score', 'peptide', 'spectrum_id'
+    """
+    # Read de novo file and select only required columns to avoid conflicts
+    denovo_df = pd.read_parquet(denovo_file)
+    required_denovo_cols = ["predictions", "log_probs", "spectrum_id"]
+    missing_denovo = [c for c in required_denovo_cols if c not in denovo_df.columns]
+    if missing_denovo:
+        raise ValueError(f"De novo parquet missing required columns: {missing_denovo}")
+    denovo_df = denovo_df[required_denovo_cols].copy()
+    denovo_df = denovo_df.rename(
+        columns={
+            "predictions": "denovo_peptide",
+            "log_probs": "denovo_score",
+        }
+    )
+
+    # Read labelled file and select only required columns to avoid conflicts
+    labelled_df = pd.read_parquet(labelled_file)
+    required_labelled_cols = ["sequence", "spectrum_id"]
+    missing_labelled = [
+        c for c in required_labelled_cols if c not in labelled_df.columns
+    ]
+    if missing_labelled:
+        raise ValueError(
+            f"Labelled parquet missing required columns: {missing_labelled}"
+        )
+    labelled_df = labelled_df[required_labelled_cols].copy()
+    labelled_df = labelled_df.rename(columns={"sequence": "peptide"})
+
+    # Left join to preserve unlabelled spectra (they will have NaN for 'peptide')
+    joined_df = pd.merge(denovo_df, labelled_df, on="spectrum_id", how="left")
+    joined_df.sort_values(by="denovo_score", ascending=False, inplace=True)
+
+    return joined_df
+
+
+def _normalize_peptide(peptide: str, strip_flanking: bool = False) -> str:
+    """
+    Normalize a peptide sequence by removing modifications, non-alpha characters,
+    and replacing I with L.
+
+    Parameters
+    ----------
+    peptide: The peptide sequence to normalize
+    strip_flanking: If True, remove flanking amino acids (e.g., K.PEPTIDE.R -> PEPTIDE)
+
+    Returns
+    -------
+    Normalized peptide sequence
+    """
+    if pd.isna(peptide):
+        return ""
+    seq = peptide
+    if strip_flanking and len(seq) > 4:
+        # Remove flanking amino acids like K.PEPTIDE.R
+        seq = seq[2:-2]
+    # Remove modifications in brackets and keep only alphabetic characters
+    seq = "".join([c for c in re.sub(r"\[.*?\]", "", seq) if c.isalpha()])
+    return seq.replace("I", "L")
+
+
 def align_to_reference(
-    results_df: pd.DataFrame, reference_file: str, database_fdr_threshold: float = 0.01
+    results_df: pd.DataFrame,
+    reference_file: str,
+    database_fdr_threshold: float = 0.01,
+    parquet_mode: bool = False,
 ):
     """
     Annotate the database search and denovo results based on whether they agree and whether the
@@ -73,13 +152,16 @@ def align_to_reference(
                 search result for each scan
     reference_file: a string containing the path to a reference FASTA
     database_fdr_threshold: optional float describing what FDR threshold to apply to database
-                search results (default 0.01)
+                search results (default 0.01, ignored in parquet_mode)
+    parquet_mode: if True, assumes input is from parquet files where labelled spectra
+                  are already filtered to 1% FDR and 'peptide' column may be null
 
     Returns
     -------
     results_df: a dataframe containing the de novo and database search result for each scan
                 annotated based on agreement and whether each prediction is in the reference
     """
+    # Build reference protein string for fast substring matching
     all_prots_string = ""
     with open(reference_file) as f_in:
         for line in f_in:
@@ -87,20 +169,33 @@ def align_to_reference(
                 all_prots_string += line[:-1].replace("I", "L")
             else:
                 all_prots_string += "$"
-    in_tide = [x < database_fdr_threshold for x in results_df["q-value"]]
 
-    db_peps = [
-        "".join([i for i in re.sub(r"\[.*?\]", "", x[2:-2]) if i.isalpha()]).replace(
-            "I", "L"
-        )
-        for x in results_df["peptide"]
-    ]
-    denovo_peps = [
-        "".join([i for i in re.sub(r"\[.*?\]", "", x) if i.isalpha()]).replace("I", "L")
-        for x in results_df["denovo_peptide"]
-    ]
+    if parquet_mode:
+        # For parquet mode: in_tide = spectrum has a label (peptide is not null)
+        in_tide = results_df["peptide"].notna().tolist()
+
+        # Normalize peptides (no flanking amino acids in parquet format)
+        db_peps = [
+            _normalize_peptide(x, strip_flanking=False) for x in results_df["peptide"]
+        ]
+        denovo_peps = [
+            _normalize_peptide(x, strip_flanking=False)
+            for x in results_df["denovo_peptide"]
+        ]
+    else:
+        # Original mode: in_tide = q-value below threshold
+        in_tide = [x < database_fdr_threshold for x in results_df["q-value"]]
+
+        # Normalize peptides (strip flanking amino acids from database format)
+        db_peps = [
+            _normalize_peptide(x, strip_flanking=True) for x in results_df["peptide"]
+        ]
+        denovo_peps = [
+            _normalize_peptide(x, strip_flanking=False)
+            for x in results_df["denovo_peptide"]
+        ]
+
     agrees = [x == y for x, y in zip(db_peps, denovo_peps)]
-
     in_reference = [x in all_prots_string for x in denovo_peps]
 
     results_df["in_reference"] = in_reference
@@ -525,37 +620,56 @@ def main():
         prog="glissade",
         description="Control false discovery rate (FDR) for mass spectrometry de novo "
         "sequencing by combining de novo results with database search results.",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Input modes:
+  Default mode (mztab + psms.txt):
+    glissade results.mztab search.psms.txt reference.fasta
+
+  Parquet mode (--parquet):
+    glissade --parquet denovo.parquet labelled.parquet reference.fasta
+        """,
     )
     parser.add_argument(
         "denovo_results",
-        help="Path to de novo sequencing results file (.mztab format)",
+        help="De novo results file (.mztab or .parquet with --parquet flag)",
     )
     parser.add_argument(
-        "database_results",
-        help="Path to database search results file (Tide psms.txt format)",
+        "labelled_results",
+        help="Labelled results: database search file (.psms.txt) or labelled spectra (.parquet with --parquet flag)",
     )
     parser.add_argument(
         "fasta_file",
         help="Path to reference FASTA file for peptide validation",
     )
     parser.add_argument(
+        "--parquet",
+        action="store_true",
+        help="Use parquet input mode: denovo_results is a parquet with 'predictions', 'log_probs', 'spectrum_id'; "
+        "labelled_results is a parquet with 'sequence', 'spectrum_id'",
+    )
+    parser.add_argument(
         "-n",
         "--n_bootstraps",
         type=int,
         default=100,
-        help="Number of bootstrap iterations for FDR estimation",
+        help="Number of bootstrap iterations for FDR estimation (default: 100)",
     )
     args = parser.parse_args(args=sys.argv[1:])
 
     denovo_results = args.denovo_results
-    database_results = args.database_results
+    labelled_results = args.labelled_results
     fasta_file = args.fasta_file
     n_bootstraps = args.n_bootstraps
+    parquet_mode = args.parquet
 
     print("Reading search results and aligning to reference...")
-    joined_df = read_data(database_results, denovo_results)
-    labeled_df = align_to_reference(joined_df, fasta_file)
+    if parquet_mode:
+        joined_df = read_parquet_data(denovo_results, labelled_results)
+        labeled_df = align_to_reference(joined_df, fasta_file, parquet_mode=True)
+    else:
+        joined_df = read_data(labelled_results, denovo_results)
+        labeled_df = align_to_reference(joined_df, fasta_file, parquet_mode=False)
     matched_scores, external_scores, external_peps = seperate_scores(labeled_df)
     print(f"Total matched scores: {len(matched_scores)}")
 
