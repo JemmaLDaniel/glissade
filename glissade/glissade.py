@@ -521,17 +521,30 @@ def write_results(peptides, peptide_fdrs, scores):
 
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("denovo_results")
-    parser.add_argument("database_results")
-    parser.add_argument("fasta_file")
+    parser = argparse.ArgumentParser(
+        prog="glissade",
+        description="Control false discovery rate (FDR) for mass spectrometry de novo "
+        "sequencing by combining de novo results with database search results.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    parser.add_argument(
+        "denovo_results",
+        help="Path to de novo sequencing results file (.mztab format)",
+    )
+    parser.add_argument(
+        "database_results",
+        help="Path to database search results file (Tide psms.txt format)",
+    )
+    parser.add_argument(
+        "fasta_file",
+        help="Path to reference FASTA file for peptide validation",
+    )
     parser.add_argument(
         "-n",
         "--n_bootstraps",
         type=int,
         default=100,
-        required=False,
-        help="Number of bootstrap samples to perform",
+        help="Number of bootstrap iterations for FDR estimation",
     )
     args = parser.parse_args(args=sys.argv[1:])
 
