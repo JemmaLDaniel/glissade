@@ -20,8 +20,21 @@ dependencies = [
     "matplotlib>3.10"
 ]
 
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/novoboard"]
+
 [project.scripts]
-glissade = "glissade.glissade:main"
+glissade = "glissade:main"
 
 [tool.setuptools.packages.find]
 exclude = ["data"]
+
+[dependency-groups]
+dev = [
+    "pre-commit>=4.5.1",
+    "pytest>=9.0.2",
+]
