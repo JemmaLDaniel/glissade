@@ -11,6 +11,60 @@ Glissade estimates FDR for de novo sequencing results by leveraging database sea
 3. Estimate the mixing parameter π₀ (proportion of incorrect predictions in external peptides)
 4. Assign q-values to each external peptide based on inferred FDR
 
+## Method
+
+### Peptide Classification
+
+Glissade classifies each de novo prediction into categories based on comparison with database search results and a reference proteome:
+
+| Category | Definition | Interpretation |
+| -------- | ---------- | -------------- |
+| **Matched** | Spectrum identified by database search (at 1% FDR) AND de novo prediction matches the database result | High-confidence true positives used to model the correct prediction score distribution |
+| **External** | Spectrum NOT identified by database search AND de novo prediction NOT found in reference FASTA | Potentially novel peptides to be scored; mixture of true and false positives |
+| Excluded | Spectrum not identified by database search BUT de novo prediction IS in reference FASTA | Excluded because these may be true positives that database search missed |
+
+### Sequence Matching
+
+A de novo prediction is considered to "match" a database search result (or reference FASTA) based on **exact sequence identity** after normalization:
+
+1. **Modifications stripped**: Bracketed modifications (e.g., `M[UNIMOD:35]`) are removed
+2. **Non-alphabetic characters removed**: Only amino acid letters are compared
+3. **I/L equivalence**: Isoleucine (I) and Leucine (L) are treated as identical (both normalized to L)
+
+For example, these would all match:
+
+- `PEPTLDE` matches `PEPTIDE` (I/L equivalence)
+- `PEM[+15.99]PTIDE` matches `PEMPTIDE` (modification stripped)
+
+This is a strict sequence-level comparison — no fragment ion matching or partial alignment is performed.
+
+### Why is the FASTA file required?
+
+The reference FASTA is essential for defining the "external" peptide set. Peptides that appear in the reference proteome but weren't identified by database search are excluded from FDR estimation because they could be true positives (correct predictions that database search failed to find). By excluding these, the external set contains only peptides that are either:
+
+- Truly novel (not in the reference) — true positives
+- Incorrect predictions — false positives
+
+This separation is critical for accurate FDR estimation.
+
+### Output: q-value (Threshold-Based FDR)
+
+The output `q-value` represents the **minimum FDR at which each peptide would be accepted** based on its score. This is a threshold-based, set-level FDR estimate:
+
+| Metric | Meaning | Provided by Glissade? |
+| ------ | ------- | --------------------- |
+| **q-value** | If you accept all peptides scoring ≥ this threshold, this is the expected false discovery proportion in that set | Yes |
+| **Per-PSM FDR** | The FDR estimated individually for this specific PSM | No |
+| **PEP** | Posterior error probability — the probability this specific identification is incorrect | No |
+
+Glissade provides threshold-based q-values, not per-PSM error estimates. To filter results at a desired FDR (e.g., 1%), accept all peptides with `q-value ≤ 0.01`.
+
+The q-values are computed by:
+
+1. Estimating FDR at many score thresholds using bootstrapped samples
+2. Applying a monotonicity transform so that higher-scoring peptides never have higher q-values
+3. Assigning each peptide the q-value corresponding to its score threshold
+
 ## Installation
 
 Clone this repository and install with [uv](https://docs.astral.sh/uv/):
