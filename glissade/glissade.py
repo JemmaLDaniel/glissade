@@ -60,16 +60,42 @@ def read_data(db_file: str, denovo_file: str):
     return joined_df
 
 
-def read_parquet_data(denovo_file: str, labelled_file: str) -> pd.DataFrame:
+def _read_tabular_file(filepath: str) -> pd.DataFrame:
     """
-    Read in de novo predictions and labelled spectra from parquet files and join
-    on spectrum ID.
+    Read a tabular file (parquet or CSV) based on file extension.
 
     Parameters
     ----------
-    denovo_file: Path to parquet file containing de novo predictions with columns:
+    filepath: Path to the file (.parquet, .csv, or .tsv)
+
+    Returns
+    -------
+    DataFrame containing the file contents
+    """
+    if filepath.endswith(".parquet"):
+        return pd.read_parquet(filepath)
+    elif filepath.endswith(".csv"):
+        return pd.read_csv(filepath)
+    elif filepath.endswith(".tsv"):
+        return pd.read_csv(filepath, sep="\t")
+    else:
+        # Try parquet first, fall back to CSV
+        try:
+            return pd.read_parquet(filepath)
+        except Exception:
+            return pd.read_csv(filepath)
+
+
+def read_parquet_data(denovo_file: str, labelled_file: str) -> pd.DataFrame:
+    """
+    Read in de novo predictions and labelled spectra from tabular files and join
+    on spectrum ID. Supports parquet, CSV, and TSV formats.
+
+    Parameters
+    ----------
+    denovo_file: Path to file containing de novo predictions with columns:
                  'predictions', 'log_probs', 'spectrum_id'
-    labelled_file: Path to parquet file containing labelled spectra with columns:
+    labelled_file: Path to file containing labelled spectra with columns:
                    'sequence', 'spectrum_id'
 
     Returns
@@ -78,11 +104,11 @@ def read_parquet_data(denovo_file: str, labelled_file: str) -> pd.DataFrame:
                with columns: 'denovo_peptide', 'denovo_score', 'peptide', 'spectrum_id'
     """
     # Read de novo file and select only required columns to avoid conflicts
-    denovo_df = pd.read_parquet(denovo_file)
+    denovo_df = _read_tabular_file(denovo_file)
     required_denovo_cols = ["predictions", "log_probs", "spectrum_id"]
     missing_denovo = [c for c in required_denovo_cols if c not in denovo_df.columns]
     if missing_denovo:
-        raise ValueError(f"De novo parquet missing required columns: {missing_denovo}")
+        raise ValueError(f"De novo file missing required columns: {missing_denovo}")
     denovo_df = denovo_df[required_denovo_cols].copy()
     denovo_df = denovo_df.rename(
         columns={
@@ -92,15 +118,13 @@ def read_parquet_data(denovo_file: str, labelled_file: str) -> pd.DataFrame:
     )
 
     # Read labelled file and select only required columns to avoid conflicts
-    labelled_df = pd.read_parquet(labelled_file)
+    labelled_df = _read_tabular_file(labelled_file)
     required_labelled_cols = ["sequence", "spectrum_id"]
     missing_labelled = [
         c for c in required_labelled_cols if c not in labelled_df.columns
     ]
     if missing_labelled:
-        raise ValueError(
-            f"Labelled parquet missing required columns: {missing_labelled}"
-        )
+        raise ValueError(f"Labelled file missing required columns: {missing_labelled}")
     labelled_df = labelled_df[required_labelled_cols].copy()
     labelled_df = labelled_df.rename(columns={"sequence": "peptide"})
 
@@ -204,7 +228,9 @@ def align_to_reference(
     return results_df
 
 
-def seperate_scores(labeled_df: pd.DataFrame, min_length: int = 8):
+def seperate_scores(
+    labeled_df: pd.DataFrame, min_length: int = 8, scores_are_log: bool = False
+):
     """
     Extract lists of matched scores and external scores to run the FDR control procedure on.
 
@@ -214,6 +240,9 @@ def seperate_scores(labeled_df: pd.DataFrame, min_length: int = 8):
                 scan identified by database search, agrees with database search, and is in the reference.
     min_length: Optional int specifying the minimum length of peptides to consider this should be large
                 enough to make random matches to the database unlikely (default 8).
+    scores_are_log: If True, scores are already log-transformed (e.g., log probabilities) and will
+                    not be log-transformed again. If False (default), scores are assumed to be
+                    positive values that need log transformation.
 
     Returns
     -------
@@ -222,27 +251,74 @@ def seperate_scores(labeled_df: pd.DataFrame, min_length: int = 8):
     external_peps: A list containing the peptides corresponding to external scores for reporting
                    the final list of discoveries
     """
-    matched_df = labeled_df[
-        labeled_df["in_tide"] & labeled_df["agrees"] & (labeled_df["denovo_score"] > 0)
+    # Verify required columns exist
+    required_cols = [
+        "in_tide",
+        "agrees",
+        "in_reference",
+        "denovo_score",
+        "denovo_peptide",
     ]
-    external_df = labeled_df[
-        ~labeled_df["in_tide"]
-        & ~labeled_df["in_reference"]
-        & (labeled_df["denovo_score"] > 0)
-    ]
+    missing = [c for c in required_cols if c not in labeled_df.columns]
+    if missing:
+        raise ValueError(
+            f"DataFrame missing required columns: {missing}. "
+            f"Available columns: {list(labeled_df.columns)}"
+        )
 
-    matched_df = matched_df[
-        matched_df["denovo_peptide"].apply(lambda x: len(x) >= min_length)
-    ]
-    external_df = external_df[
-        external_df["denovo_peptide"].apply(lambda x: len(x) >= min_length)
-    ]
+    # Filter valid scores: for log scores, filter out NaN/inf; for positive scores, filter > 0
+    if scores_are_log:
+        valid_score = labeled_df["denovo_score"].notna() & np.isfinite(
+            labeled_df["denovo_score"]
+        )
+    else:
+        valid_score = labeled_df["denovo_score"] > 0
+
+    matched_df = labeled_df[
+        labeled_df["in_tide"] & labeled_df["agrees"] & valid_score
+    ].copy()
+    external_df = labeled_df[
+        ~labeled_df["in_tide"] & ~labeled_df["in_reference"] & valid_score
+    ].copy()
+
+    # Filter by peptide length (handle empty dataframes)
+    if len(matched_df) > 0:
+        matched_df = matched_df[
+            matched_df["denovo_peptide"].apply(lambda x: len(str(x)) >= min_length)
+        ]
+    if len(external_df) > 0:
+        external_df = external_df[
+            external_df["denovo_peptide"].apply(lambda x: len(str(x)) >= min_length)
+        ]
+
+    # Check we have enough data
+    if len(matched_df) == 0:
+        raise ValueError(
+            "No matched peptides found. This could mean:\n"
+            "  - No de novo predictions match database search results\n"
+            f"  - All matched peptides are shorter than min_length ({min_length})\n"
+            f"  - Total labelled spectra: {labeled_df['in_tide'].sum()}\n"
+            f"  - Spectra where de novo agrees with label: {labeled_df['agrees'].sum()}"
+        )
+    if len(external_df) == 0:
+        raise ValueError(
+            "No external peptides found. This could mean:\n"
+            "  - All de novo predictions are either in the reference FASTA or match database search\n"
+            f"  - Total unlabelled spectra: {(~labeled_df['in_tide']).sum()}\n"
+            f"  - Unlabelled not in reference: {((~labeled_df['in_tide']) & (~labeled_df['in_reference'])).sum()}"
+        )
 
     matched_peps = matched_df.groupby("denovo_peptide")["denovo_score"].max()
     external_peps = external_df.groupby("denovo_peptide")["denovo_score"].max()
 
-    matched_scores = np.log(matched_peps.values)
-    external_scores = np.log(external_peps.values)
+    # Only apply log transform if scores are not already log-transformed
+    if scores_are_log:
+        matched_scores = matched_peps.values
+        external_scores = external_peps.values
+    else:
+        matched_scores = np.log(matched_peps.values)
+        external_scores = np.log(external_peps.values)
+
     return matched_scores, external_scores, list(external_peps.index)
 
 
@@ -626,17 +702,18 @@ Input modes:
   Default mode (mztab + psms.txt):
     glissade results.mztab search.psms.txt reference.fasta
 
-  Parquet mode (--parquet):
-    glissade --parquet denovo.parquet labelled.parquet reference.fasta
+  Tabular mode (--parquet):
+    glissade --parquet denovo.csv labelled.parquet reference.fasta
+    (supports .parquet, .csv, .tsv files)
         """,
     )
     parser.add_argument(
         "denovo_results",
-        help="De novo results file (.mztab or .parquet with --parquet flag)",
+        help="De novo results file (.mztab, or .parquet/.csv/.tsv with --parquet flag)",
     )
     parser.add_argument(
         "labelled_results",
-        help="Labelled results: database search file (.psms.txt) or labelled spectra (.parquet with --parquet flag)",
+        help="Labelled results: database search file (.psms.txt), or .parquet/.csv/.tsv with --parquet flag",
     )
     parser.add_argument(
         "fasta_file",
@@ -645,8 +722,8 @@ Input modes:
     parser.add_argument(
         "--parquet",
         action="store_true",
-        help="Use parquet input mode: denovo_results is a parquet with 'predictions', 'log_probs', 'spectrum_id'; "
-        "labelled_results is a parquet with 'sequence', 'spectrum_id'",
+        help="Use tabular input mode (parquet/csv/tsv): denovo_results needs 'predictions', 'log_probs', 'spectrum_id'; "
+        "labelled_results needs 'sequence', 'spectrum_id'",
     )
     parser.add_argument(
         "-n",
@@ -667,10 +744,16 @@ Input modes:
     if parquet_mode:
         joined_df = read_parquet_data(denovo_results, labelled_results)
         labeled_df = align_to_reference(joined_df, fasta_file, parquet_mode=True)
+        # Parquet mode uses log_probs which are already log-transformed
+        matched_scores, external_scores, external_peps = seperate_scores(
+            labeled_df, scores_are_log=True
+        )
     else:
         joined_df = read_data(labelled_results, denovo_results)
         labeled_df = align_to_reference(joined_df, fasta_file, parquet_mode=False)
-    matched_scores, external_scores, external_peps = seperate_scores(labeled_df)
+        matched_scores, external_scores, external_peps = seperate_scores(
+            labeled_df, scores_are_log=False
+        )
     print(f"Total matched scores: {len(matched_scores)}")
 
     print(

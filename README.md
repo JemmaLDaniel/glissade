@@ -103,9 +103,9 @@ glissade <denovo_results> <labelled_results> <fasta_file> [options]
 glissade results.mztab tide_search.psms.txt uniprot_human.fasta -n 200
 ```
 
-### Parquet Mode
+### Tabular Mode (--parquet)
 
-For working with custom de novo model outputs in parquet format:
+For working with custom de novo model outputs in tabular format (parquet, CSV, or TSV):
 
 ```bash
 glissade --parquet <denovo_results> <labelled_results> <fasta_file> [options]
@@ -113,8 +113,8 @@ glissade --parquet <denovo_results> <labelled_results> <fasta_file> [options]
 
 | Argument | Description |
 | ---------- | ------------- |
-| `denovo_results` | Parquet file with de novo predictions (columns: `predictions`, `log_probs`, `spectrum_id`) |
-| `labelled_results` | Parquet file with labelled spectra at 1% FDR (columns: `sequence`, `spectrum_id`) |
+| `denovo_results` | De novo predictions file (`.parquet`, `.csv`, or `.tsv`) with columns: `predictions`, `log_probs`, `spectrum_id` |
+| `labelled_results` | Labelled spectra file (`.parquet`, `.csv`, or `.tsv`) at 1% FDR with columns: `sequence`, `spectrum_id` |
 | `fasta_file` | Path to reference FASTA file for peptide validation |
 
 **Example:**
@@ -132,13 +132,39 @@ glissade --parquet denovo_predictions.parquet labelled_spectra.parquet uniprot_h
 
 ## Output
 
-Glissade outputs a tab-separated file `peptide.tsv` containing:
+Glissade outputs a tab-separated file `peptide.tsv` containing **only external peptides** (those not identified by database search and not in the reference proteome):
 
 | Column | Description |
 | -------- | ------------- |
 | `Peptide` | The de novo peptide sequence |
 | `Score` | Log-transformed de novo confidence score |
 | `q-value` | Estimated false discovery rate at the score threshold |
+
+## Practical Workflow
+
+Glissade is designed to estimate FDR for **potentially novel peptides** that cannot be validated by database search. The intended workflow for using glissade with your full prediction set:
+
+| Prediction Category | Source of FDR Estimate |
+| ------------------- | ---------------------- |
+| De novo matches database search result | Use database search q-value (already validated) |
+| De novo found in reference proteome, no DB match | Likely correct; consider accepting or use conservative threshold |
+| De novo NOT in proteome, no DB match | **Use glissade q-value** from `peptide.tsv` |
+
+### Step-by-step workflow
+
+1. **Run glissade** to get q-values for external peptides
+2. **Join results** with your full predictions on peptide sequence
+3. **Assign FDR** to each prediction:
+   - If spectrum has a database search match → use database search q-value
+   - If de novo peptide is in `peptide.tsv` → use glissade q-value
+   - If de novo peptide is in reference proteome → flag as "potentially correct" (no q-value needed)
+4. **Filter** at your desired FDR threshold
+
+### Important considerations
+
+- Glissade does **not** output q-values for matched or in-proteome peptides — these are already validated or likely correct
+- The output `peptide.tsv` contains only the "external" subset of your predictions
+- To filter your full results, you must join glissade output back to your original predictions
 
 ## Input Formats
 
@@ -160,11 +186,13 @@ Supports Tide `psms.txt` format with columns:
 - `peptide`: Database peptide sequence
 - `q-value`: Database search FDR
 
-### Parquet Mode
+### Tabular Mode (--parquet)
 
-#### De novo predictions parquet
+Supports `.parquet`, `.csv`, and `.tsv` file formats.
 
-Parquet file containing all de novo predictions (labelled and unlabelled spectra):
+#### De novo predictions file
+
+Tabular file containing all de novo predictions (labelled and unlabelled spectra):
 
 | Column | Description |
 | -------- | ------------- |
@@ -172,9 +200,9 @@ Parquet file containing all de novo predictions (labelled and unlabelled spectra
 | `log_probs` | Model confidence score (log probability) |
 | `spectrum_id` | Unique spectrum identifier |
 
-#### Labelled spectra parquet
+#### Labelled spectra file
 
-Parquet file containing spectra with known peptide identifications (pre-filtered to 1% FDR):
+Tabular file containing spectra with known peptide identifications (pre-filtered to 1% FDR):
 
 | Column | Description |
 | -------- | ------------- |
